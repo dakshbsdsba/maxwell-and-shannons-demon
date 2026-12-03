@@ -8,7 +8,7 @@ The project has three parts:
 2. **The Szilard engine.** An analytic treatment of the one-particle engine and a Langevin simulation of the piston. The simulation reproduces the exact soft-wall free energy and recovers $kT\ln 2$ in the hard-wall limit.
 3. **Volatility harvesting.** An exact discrete-time inequality, a continuous-time Ito decomposition, a two-asset round trip, a Monte Carlo market with zero log drift, a zero-arithmetic-drift control, and a transaction-cost scan.
 
-The full write-up is in [REPORT.md](REPORT.md). The mechanical explanation of the code is in [DESIGN.md](DESIGN.md).
+The blog-style write-up is in [REPORT.md](REPORT.md). The full technical version, with the stage-by-stage entropy tables and the detailed derivations, is in [docs/REPORT_TECHNICAL.md](docs/REPORT_TECHNICAL.md). The mechanical explanation of the code is in [DESIGN.md](DESIGN.md).
 
 ## Headline results
 
@@ -45,6 +45,51 @@ Run one experiment at a time:
 .venv/bin/python -m maxwell_ec portfolio --output results
 ```
 
+## Progress and ETA
+
+Each CLI run draws a progress bar on `stderr` with the percentage, the completed and total units, and an estimated time to completion. The JSON summary still goes to `stdout`, so piping the output into a file or another program is safe.
+
+```text
+Szilard piston     [##########################] 100%  100000/100000  ETA 00:00
+Convergence        [##########################] 100%  3/3  ETA 00:00
+```
+
+The bar redraws in place on a terminal and prints quarterly lines when the output is piped. Disable it with `--no-progress`:
+
+```bash
+.venv/bin/python -m maxwell_ec all --output results --no-progress
+```
+
+## Local UI
+
+The repo ships a browser laboratory for all four experiments. The page is one scrolling screen with four sections, and every number on it is computed in Python by the same modules the command line uses. There is no build step, no framework, and no CDN.
+
+```bash
+.venv/bin/python -m maxwell_ec ui
+```
+
+Open <http://127.0.0.1:8765>. The server binds to loopback only by default. Use `--host` and `--port` to change that.
+
+The four sections:
+
+- **Portfolio lab.** A volatility slider from 5% to 150% annualized, a horizon slider from 21 to 10000 trading days, one to eight assets, a correlation slider, the risky allocation, the rebalancing frequency, and a fee. A move-model toggle switches between the volatility-driven lognormal step and explicit up and down moves, with sliders for both. The Classic +100 / −50 preset loads the textbook case in one click. The drift toggle chooses zero log drift or zero arithmetic drift. The chart compares the rebalanced basket, the same basket left alone, and cash, with a hover inspector. Monte Carlo draws up to 200 paths and a 10th to 90th percentile band, with fewer paths on long horizons so the request stays responsive.
+- **Maxwell's demon.** A two-chamber gas with a velocity-selective door. The demon opens for fast particles moving right and slow particles moving left, and closes otherwise. The panel shows both temperatures, the gap, the fraction of fast particles on the right, the door decisions, and the Landauer cost of the memory. Turn the demon off and the gas returns to equilibrium.
+- **Szilard engine.** A live cycle animation. The measurement error slider changes how often the demon is wrong, the temperature slider rescales every energy, and the speed slider changes the pace. The ledger accumulates gross work and erasure cost, and the expected values show the mutual information, the optimal expansion fraction, and the net work per cycle.
+- **Flashing ratchet.** Recorded trajectories for the asymmetric potential and the symmetric control, played back side by side. Sliders for asymmetry, barrier, period, duty cycle, temperature, and speed. The readout shows both currents and their ratio.
+
+The API is small and read only:
+
+| Endpoint | What it runs |
+|---|---|
+| `/api/portfolio` | `lab.portfolio_payload` |
+| `/api/portfolio/mc` | `lab.portfolio_monte_carlo` |
+| `/api/szilard` | `lab.szilard_payload` |
+| `/api/ratchet` | `lab.ratchet_payload` |
+| `/api/demon` | `lab.demon_payload` |
+
+
+`lab.py` is the only bridge. It calls `portfolio`, `analytics`, `binomial`, `demon`, `szilard`, `information`, and `ratchet` directly. The JavaScript never integrates a Langevin equation and never prices a portfolio. It draws the payload.
+
 ## Tests and checks
 
 ```bash
@@ -53,7 +98,7 @@ Run one experiment at a time:
 .venv/bin/python -m flake8 .
 ```
 
-The test suite covers the analytic identities, the simulation convergence, the ratchet controls, the market invariants, and the cost model. The code is PEP8 clean under `black` and `flake8` with no per-file ignores.
+The suite has 86 tests and covers the analytic identities, the simulation convergence, the ratchet controls, the market invariants, the cost model, the progress bar, the demon gas, the binomial market, the payload builders, and the HTTP API. The code is PEP8 clean under `black` and `flake8` with no per-file ignores.
 
 ## Repository layout
 
@@ -65,9 +110,21 @@ maxwell_ec/
   szilard.py         analytic Szilard and Landauer bookkeeping
   szilard_sim.py     Langevin piston simulation
   ratchet.py         flashing Brownian ratchet
+  demon.py           many-particle Maxwell demon gas
   portfolio.py       synthetic markets and rebalancing
+  binomial.py        explicit up and down moves
   analytics.py       variance, excess growth, and transaction costs
   experiments.py     experiment orchestration
+  progress.py        terminal progress bars and ETAs
+  lab.py             JSON payloads for the local UI
+  webapp.py          local server and read-only API
+  web/               page shell, styles, and one script per section
+    js/util.js
+    js/portfolio.js
+    js/demon.js
+    js/szilard.js
+    js/ratchet.js
+    js/app.js
   figure_style.py    shared Matplotlib style
   figures_szilard.py
   figures_ratchet.py
@@ -78,12 +135,18 @@ tests/
   test_szilard.py
   test_szilard_sim.py
   test_ratchet.py
+  test_demon.py
+  test_binomial.py
   test_portfolio.py
   test_analytics.py
+  test_progress.py
+  test_lab.py
+  test_webapp.py
 results/
   fig_*.png          generated figures
   summary.json       generated numerical summary
-REPORT.md            full write-up
+REPORT.md            blog-style write-up
+docs/REPORT_TECHNICAL.md  full technical version
 DESIGN.md            mechanical explanation of the code
 ```
 
@@ -95,7 +158,7 @@ The work was divided into three roughly equal packages. Each member led one pack
 |---|---|---|---:|
 | Daksh Yadav | Finance and portfolio side | Volatility harvesting theory in Sections 4.1 to 4.7, the portfolio and cost experiments, the zero-log versus zero-arithmetic argument, final integration and submission | 33% |
 | Kevin | Theoretical and physical interpretation | Maxwell's demon in Section 1, Szilard engine theory in Sections 2.1 to 2.4, thermal ratcheting in Section 3, the demon-ratchet-portfolio analogy in Section 4.8 | 34% |
-| Craig | Simulation, tests, and reproducibility | The `maxwell_ec` package, the 51-test suite, the figure pipeline, `DESIGN.md`, the reproducibility checks, and validation of `results/summary.json` | 33% |
+| Craig | Simulation, tests, and reproducibility | The `maxwell_ec` package, the test suite, the figure pipeline, `DESIGN.md`, the reproducibility checks, and validation of `results/summary.json` | 33% |
 
 Shared work: all three read the full report and checked the headline numbers against `results/summary.json`. Daksh checked the finance claims, Kevin checked the physics, and Craig checked that every number in the report can be regenerated by the commands in this README.
 
@@ -127,7 +190,7 @@ The result is in `results/summary.json` under `szilard.main`.
 
 ## References
 
-The main references are listed in [REPORT.md](REPORT.md). The assigned readings used for context were Volker Ziemann's *Physics and Finance* and Jan W. Dash's *Quantitative Finance and Risk Management*.
+The main references are listed in [docs/REPORT_TECHNICAL.md](docs/REPORT_TECHNICAL.md). The assigned readings used for context were Volker Ziemann's *Physics and Finance* and Jan W. Dash's *Quantitative Finance and Risk Management*.
 
 ## License and use
 

@@ -21,7 +21,9 @@ constants
             +--> analytics   (variance, excess growth, costs)
 
 information, szilard, entropy_audit, szilard_sim, ratchet,
-portfolio, analytics
+demon, portfolio, analytics, binomial
+   |
+   +--> progress      (terminal bars and ETAs)
    |
    +--> experiments --> figure_style
             |               |
@@ -30,10 +32,14 @@ portfolio, analytics
             |               +--> figures_portfolio
             |               +--> figures_growth
    |
-   +--> cli
+   +--> webapp --> lab --> portfolio, analytics, szilard, ratchet
+   |         |
+   |         +--> web/
+   |
+   +--> cli --> experiments, webapp
 ```
 
-No lower layer imports a higher layer. `information` has no local dependencies except `constants`. `szilard` imports `information`. `entropy_audit` imports `szilard`. `experiments` is the only module that knows about all three experiments. The figure modules read result objects and write PNG files. `figure_style` holds the shared colors and the save helper. `cli` parses arguments and calls `experiments`.
+No lower layer imports a higher layer. `information` has no local dependencies except `constants`. `szilard` imports `information`. `entropy_audit` imports `szilard`. `demon` models the sorting gas. `binomial` models explicit up and down moves and imports the correlation helper from `portfolio`. `progress` has no local dependencies. `experiments` is the only module that knows about all three experiments and it imports `progress`. The figure modules read result objects and write PNG files. `figure_style` holds the shared colors and the save helper. `lab` turns the model outputs into JSON-ready payloads. `webapp` serves those payloads and the static `web/` assets with a standard-library HTTP server. The browser draws the payloads and never runs a model of its own. `cli` parses arguments and calls `experiments` or `webapp`.
 
 ## 2. `constants.py`
 
@@ -357,7 +363,7 @@ Closed-form variance, excess growth, turnover, and a cost-aware rebalancing simu
 
 The variance and excess growth are closed-form functions, separate from the Monte Carlo. The alternative is to estimate them only from simulations. The closed forms are exact, fast, and testable, and they give the simulation a target to check against. The cost simulation is a separate function because it changes the state update: the weights drift between rebalances, and the value is reduced by the cost. Mixing it into `rebalanced_portfolio` would add a branch to the hot loop and make the base case harder to read.
 
-## 8. `experiments.py` and the figure modules
+## 8. `experiments.py`, `progress.py`, and the figure modules
 
 `experiments.py` is the orchestration layer. Each `run_*` function:
 
@@ -368,25 +374,226 @@ The variance and excess growth are closed-form functions, separate from the Mont
 
 `run_all` calls the three `run_*` functions and writes `results/summary.json`.
 
+### 8.1 `progress.py`
+
+A progress bar with an ETA, written to `stderr` so the JSON on `stdout` stays clean.
+
+| Item | Meaning |
+|---|---|
+| `total` | Number of work units. Must be positive. |
+| `label` | Left-hand label, padded to 18 characters. |
+| `stream` | Output stream, default `sys.stderr`. |
+| `width` | Bar width in characters, default 26. |
+| `interactive` | Redraw with `\r` on a terminal, print quarterly lines otherwise. |
+
+The ETA is `elapsed * (total - completed) / completed`. At zero completed units it is `--:--`. The bar is clamped to `[0, total]`, and `close()` is idempotent.
+
+Invariants:
+
+1. `render_bar` always returns exactly `width` characters.
+2. `0 <= completed <= total` after every update.
+3. The percentage is monotone non-decreasing.
+4. No write happens after `close()`.
+5. A non-terminal stream prints at most one line per quarter of the run.
+
+Edge cases: `total <= 0` raises `ValueError` in the constructor. `completed > total` is clamped rather than rejected. `close()` at 100 percent does not print a duplicate line. A non-finite ETA prints `--:--`.
+
+The alternative is `tqdm`, which is a dependency and whose ETA line is harder to keep consistent with the project's output. The module is about 100 lines and has no third-party imports.
+
+### 8.2 The figure modules
+
 The figure code is split by experiment. `figures_szilard.py` has the two Szilard figures. `figures_ratchet.py` has the current scan and the trajectory. `figures_portfolio.py` has the median paths, the round trip, the drift comparison, and the growth histograms. `figures_growth.py` has the premium curves and the cost scan. `figure_style.py` holds the shared colors, the `prepare` function, and the `save` helper. Every figure function takes result objects, draws with Matplotlib, and writes a PNG. `figure_style.py` sets the `Agg` backend at import time, so it works on a headless machine. No figure function returns a value. The only side effect is the PNG file.
 
 The figures do not recompute the physics. They read the arrays and scalars from the result objects. The one exception is `figures_portfolio._plot_median_paths`, which simulates 200 median paths because the median path is a property of the ensemble, not of a single `MarketResult`. That simulation uses the same `MarketConfig` and the same `simulate_paths` function, so it is consistent with the main experiment.
 
-## 9. `cli.py`
+## 9. `lab.py`, `webapp.py`, `cli.py`, and the web assets
+
+### 9.1 `lab.py`
+
+`lab.py` is the bridge between the browser and the models. It takes plain
+scalars, calls the same modules the CLI uses, and returns JSON-ready
+dictionaries. It contains no physics and no finance of its own.
+
+| Function | Inputs | Output |
+|---|---|---|
+| `market_config` | sigma, steps, assets, correlation, weight, regime, seed | A `MarketConfig` with one cash asset |
+| `path_metrics` | value path, `dt` | Final value, total return, log growth, volatility, drawdown |
+| `portfolio_payload` | the portfolio controls | Series, metrics, theory values, market echo |
+| `portfolio_monte_carlo` | the portfolio controls and a path count | Percentile bands, terminal values, median metrics |
+| `szilard_payload` | error rate, `kT`, cycles, seed | Per-cycle records and analytic summary |
+| `ratchet_payload` | asymmetry, barrier, period, duty, `kT`, particles, cycles, seed | Recorded frames, currents from a longer run, potential samples |
+| `demon_payload` | door, threshold, demon, steps, particles, seed | Recorded positions, temperatures, decisions, erasure cost |
+
+The cash asset is the important trick. A partial risky allocation is
+represented as a market with `n + 1` assets, where the last asset has zero
+volatility and a constant price of one. The existing portfolio code then
+handles cash without a special case, and the weights still sum to one.
+
+Invariants:
+
+1. The rebalanced path comes from `analytics.simulate_with_costs`.
+2. The buy-and-hold path comes from `portfolio.buy_and_hold_portfolio` on the
+   same price array, so the two lines differ only by the trading rule.
+3. Every Szilard cycle comes from `szilard.run_cycle`.
+4. Every ratchet frame comes from `ratchet.record_trajectory`, and the two
+   currents come from `ratchet.simulate_ratchet` over a longer ensemble.
+5. Every payload is strict JSON. `allow_nan=False` is used at the HTTP layer,
+   so an infinity would fail loudly instead of becoming `null`.
+6. The functions do not clamp. Range checks belong to the HTTP layer, so a bad
+   request fails with a 400 instead of quietly running a different experiment.
+
+Edge cases: `every = 0` becomes `steps + 1`, which never triggers a rebalance.
+`assets = 1` makes correlation irrelevant. `error = 0` means the wrong branch
+has probability zero and never occurs. A period shorter than two time steps is
+rejected by `RatchetConfig`. On horizons of 1000 days or more, the Monte Carlo
+path count is reduced to 80, 40, or 20, because each path runs a Python loop
+over the full horizon.
+
+The alternative is to port the models to JavaScript. That would be faster per
+slider move, but it would create a second source of truth and the browser
+numbers could drift from the report. A local request costs 10 to 100
+milliseconds and keeps one implementation.
+
+### 9.2 `webapp.py`
+
+A `ThreadingHTTPServer` with a read-only JSON API and static files.
+
+| Route | Response |
+|---|---|
+| `/` | `web/index.html` |
+| `/static/<path>` | A file under `web/` |
+| `/api/portfolio` | One path from `portfolio_payload` |
+| `/api/portfolio/mc` | Percentile bands from `portfolio_monte_carlo` |
+| `/api/szilard` | A cycle batch from `szilard_payload` |
+| `/api/ratchet` | A recorded trajectory from `ratchet_payload` |
+| `/api/demon` | A recorded gas run from `demon_payload` |
+
+Every query parameter has a default, a type, and an inclusive range. A
+non-numeric or out-of-range value returns 400 with the parameter name. An
+unknown endpoint returns 404. An unexpected exception prints a traceback and
+returns 500.
+
+Invariants:
+
+1. No request writes to disk.
+2. A file path must resolve inside `web/`, otherwise 404.
+3. Responses are JSON or a known static content type.
+4. Two browser tabs do not share mutable server state.
+
+Edge cases: `/static/../webapp.py` returns 404. A missing static file
+returns 404.
+
+The alternative is Flask. The standard library server is enough for a
+single-user local page and adds no dependency.
+
+### 9.3 `cli.py`
 
 Inputs:
 
-- `command`: one of `szilard`, `ratchet`, `portfolio`, `all`.
+- `command`: one of `szilard`, `ratchet`, `portfolio`, `all`, `ui`.
 - `--output`: directory, default `results`.
+- `--no-progress`: disable the terminal progress bars.
+- `--host` and `--port`: web UI bind address.
 
 Outputs:
 
-- Creates the output directory.
+- Creates the output directory for the experiment commands.
 - Runs the requested experiment.
-- Prints the summary as JSON to stdout.
+- Prints the summary as JSON to `stdout`.
 - Writes figures and, for `all`, `summary.json`.
+- For `ui`, starts the local server and blocks until interrupted.
 
-The CLI does not catch exceptions. A bad configuration or a missing dependency surfaces as a traceback, which is the right behavior for a research script. A production CLI would catch and format the error.
+The CLI does not catch experiment exceptions. A bad configuration or a missing
+dependency surfaces as a traceback, which is the right behavior for a research
+script.
+
+### 9.4 Web assets
+
+| File | Job |
+|---|---|
+| `web/index.html` | The five-section page shell |
+| `web/style.css` | The visual system and responsive layout |
+| `web/js/util.js` | Formatting, clamping, canvas setup, JSON fetch |
+| `web/js/portfolio.js` | Portfolio controls, chart, metrics, edge panel |
+| `web/js/szilard.js` | Cycle animation and ledger |
+| `web/js/ratchet.js` | Trajectory playback and current readout |
+| `web/js/demon.js` | Gas playback, temperature readout, door controls |
+| `web/js/app.js` | Section navigation and startup |
+
+There is no build step, no framework, and no CDN. Each file is a plain
+script with one responsibility. The browser is a renderer. The data flow is
+one way: controls produce a query string, `lab.py` runs the model, the JSON
+response is drawn. JavaScript never integrates a Langevin equation, never
+prices a portfolio, and never computes a work bound.
+
+The portfolio section turns the volatility slider into a binomial step with
+`u = exp(sigma sqrt(dt)) - 1` and `d = 1 - exp(-sigma sqrt(dt))`. The regime
+toggle sets the up probability to `0.5` for zero log drift or `d / (u + d)`
+for zero arithmetic drift. Both choices are made in `lab.py`, not in the page.
+
+The Szilard section animates the geometry of each cycle from the measured
+side, the actual side, and the optimal expansion fraction. The work and
+erasure values are the ones returned by `run_cycle`.
+
+The ratchet section plays back recorded positions. The potential curve is
+sampled in Python and sent with the frames.
+
+Invariants:
+
+1. Every displayed number comes from the payload. JavaScript only formats it
+   or turns it into a bar width.
+2. A chart series has one point per period.
+3. `p10 <= p50 <= p90` at every step.
+4. The canvases redraw on resize.
+5. A failed request leaves the previous data on screen and reports the error
+   in the status bar.
+
+Edge cases: `weight = 0` is all cash. `weight = 1` is all risky. `every = 0`
+is buy and hold. A slow ratchet request shows `computing` in the badge.
+
+### 9.5 `binomial.py` and `demon.py`
+
+`binomial.py` is the explicit alternative to the lognormal market. Each
+asset moves by `up` or `down` with probability `probability`, and a
+Gaussian copula imposes the common correlation. The marginal moves stay
+exactly binomial.
+
+Inputs: `n_assets`, `n_steps`, `up`, `down`, `probability`, `correlation`,
+`weights`, `seed`. Output: prices of shape `(n_steps + 1, n_assets)` and,
+from `rebalanced_from_prices`, a value path, total cost, and rebalance
+count.
+
+Invariants:
+
+1. Every price starts at one.
+2. A price is multiplied by `1 + up` or `1 - down`, never anything else.
+3. Weights sum to one.
+4. Costs are charged only on a positive trade notional.
+5. The same seed reproduces the same prices.
+
+Edge cases: `probability = 1` is all up, `probability = 0` is all down.
+`down = 0` is allowed. A zero-weight asset never trades.
+
+`demon.py` is the many-particle gas. Particles move elastically in a
+square box. The wall has a door, and the demon opens it for fast particles
+moving right and slow particles moving left. The simulation records
+positions, speed classes, and the mean kinetic energy on each side.
+
+Inputs: `n_particles`, `n_steps`, `dt`, `door`, `threshold`, `demon`,
+`seed`, `frame_every`. Output: recorded positions, speed classes,
+left and right temperatures, door decisions, and the Landauer cost.
+
+Invariants:
+
+1. Particles stay inside the box.
+2. Reflection at the wall does not move a particle to the other side.
+3. The total kinetic energy is unchanged. The demon sorts, it does not
+   add energy.
+4. Door decisions are counted only when the demon is on.
+5. The erasure cost is `actions * kT ln 2`.
+
+Edge cases: `demon = False` returns the gas to equilibrium. A door of
+zero is not allowed. A threshold at the median splits the gas in half.
 
 ## 10. Tests as specification
 
@@ -397,6 +604,11 @@ The CLI does not catch exceptions. A bad configuration or a missing dependency s
 | `tests/test_ratchet.py` | Periodic forces, zero current for static and symmetric controls, positive current for asymmetric flashing, trajectory shape |
 | `tests/test_portfolio.py` | Round-trip example, manual rebalancing, buy-and-hold identity, configuration validation, zero-log and zero-arithmetic behavior |
 | `tests/test_analytics.py` | Variance identities, excess growth nonnegativity, zero-premium cases, turnover, cost drag |
+| `tests/test_progress.py` | Duration formatting, bar length, clamping, progress updates, close behavior |
+| `tests/test_lab.py` | Cash weights, correlation clamping, an all-cash path, path metrics, series length, zero-arithmetic sign, percentile order, Szilard information bound, ratchet wrapping, strict JSON |
+| `tests/test_binomial.py` | Deterministic up and down paths, the closed-form half-weight portfolio, cost drag, marginal moves under correlation, payload labels |
+| `tests/test_demon.py` | A positive temperature gap, equilibrium with the demon off, seed reproducibility, frame shape |
+| `tests/test_webapp.py` | Every page section, static assets, the API endpoints, a 400 on a bad parameter, and a 404 |
 
 Every test is named after the behavior it checks. A failure points to a broken invariant, not to an implementation detail.
 
@@ -408,7 +620,7 @@ The full experiment runs in about two minutes on the machine used for this repor
 - The ratchet scan: six periods times 100 cycles times up to 1,000 steps, vectorized over 2,000 particles.
 - The portfolio cost scan: 25 cells times 50 seeds times 2,520 steps.
 
-The tests run in about 15 seconds. The slowest test is the piston convergence check.
+The tests run in about 35 seconds. The slowest test is the piston convergence check. A UI portfolio request takes about 20 milliseconds at the default horizon and 120 milliseconds at 10000 days. A Szilard batch takes about 12 milliseconds, a ratchet trajectory plus its current run about 230 milliseconds, and a demon run about 500 milliseconds. The Monte Carlo request takes about one second at 504 days and about two seconds at 10000 days with 20 paths.
 
 ## 12. Alternatives considered and rejected
 
