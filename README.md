@@ -1,4 +1,4 @@
-# maxwell-ec
+# maxwell-and-shannon
 
 Maxwell's demon, the Szilard engine, and volatility harvesting, with the full derivations and a reproducible simulation.
 
